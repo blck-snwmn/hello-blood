@@ -1,0 +1,154 @@
+/// Step 1: Blood basics — ownership modes (borrow / mut / move), collections, and typed failures.
+///
+/// A small study-log summarizer that parses `"topic: minutes"` lines and aggregates totals.
+namespace basics
+
+/// A single study session record. Because `str` owns string data, `Entry` is affine (moved or cloned, not `Copy`).
+@derive(Eq, Show)
+pub struct Entry {
+    pub topic: str
+    pub minutes: u64
+}
+
+/// Study tier based on total minutes. Fieldless enums can derive `Copy`.
+@derive(Copy, Eq, Show)
+pub enum Grade {
+    Starter
+    Steady
+    DeepDive
+}
+
+/// Typed parse failures. Blood uses explicit `fails` rows instead of exceptions.
+@derive(Copy, Eq, Show)
+pub enum LogError {
+    MissingColon
+    EmptyTopic
+    InvalidMinutes
+}
+
+/// Classify total study minutes using pattern matching with a guard (`m if ...`).
+pub fn classify(minutes: u64) -> Grade {
+    match minutes {
+        0 => .Starter,
+        m if m < 60 => .Steady,
+        _ => .DeepDive,
+    }
+}
+
+/// Exhaustive enum match: listing every variant requires no fallback `_ =>` arm.
+pub fn grade_label(grade: Grade) -> str {
+    match grade {
+        .Starter => "starter",
+        .Steady => "steady",
+        .DeepDive => "deep-dive",
+    }
+}
+
+/// [Read borrow] Bare parameters borrow read-only; the caller keeps ownership of `entry`.
+pub fn format_entry(entry: Entry) -> str {
+    let label = grade_label(classify(entry.minutes))
+    "${entry.topic}: ${entry.minutes}m ($label)"
+}
+
+/// [Mutable borrow] `mut` parameters must also be marked `mut` at the call site: `add_minutes(mut total, 30)`.
+pub fn add_minutes(mut total: u64, delta: u64) {
+    total += delta
+}
+
+/// [Move] `move` parameters take ownership from the caller and consume the value.
+pub fn into_topics(move entries: Vec<Entry>) -> Vec<str> {
+    let topics: Vec<str> = []
+    for entry in entries {
+        topics.push(entry.topic.clone())
+    }
+    topics
+}
+
+/// Parse a single `"topic: 45"` line, raising `LogError` on malformed input.
+pub fn parse_line(line: str) -> Entry fails { LogError } {
+    let pair = line.split_once(":") catch {
+        std.NotFound {} => fail .MissingColon,
+    }
+    let topic = pair.before.trim()
+    if topic.is_empty() {
+        fail .EmptyTopic
+    }
+    let minutes = std.num.parse_u64(pair.after.trim()) catch {
+        std.Malformed { .. } => fail .InvalidMinutes,
+        std.Overflow {} => fail .InvalidMinutes,
+    }
+    Entry { topic, minutes }
+}
+
+/// Sum study minutes per topic across lines, skipping blank lines and `#` comments.
+pub fn summarize_by_topic(text: str) -> Map<str, u64> fails { LogError } {
+    let totals: Map<str, u64> = Map.new()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && !line.starts_with("#") {
+            let entry = parse_line(line)?
+            // `??` falls back to a default value on `Option.None` (or on a failure).
+            let current = totals.lookup(entry.topic) ?? 0
+            add_minutes(mut current, entry.minutes)
+            totals.insert(entry.topic, current)
+        }
+    }
+    totals
+}
+
+/// Sort aggregated totals by minutes descending, breaking ties by topic ascending.
+pub fn ranked_entries(totals: Map<str, u64>) -> Vec<Entry> {
+    let list: Vec<Entry> = []
+    totals.for_each { topic, minutes =>
+        list.push(Entry { topic: topic.clone(), minutes })
+    }
+    list.sort_by { a, b =>
+        match b.minutes.cmp(a.minutes) {
+            .Equal => a.topic.cmp(b.topic),
+            order => order,
+        }
+    }
+    list
+}
+
+/// Render a formatted summary report from raw study-log text.
+pub fn render_report(text: str) -> str fails { LogError } {
+    let ranked = ranked_entries(summarize_by_topic(text)?)
+    let out = ""
+    let total_minutes: u64 = 0
+    // In Blood, `for entry in ranked` borrows elements read-only by default (like `for entry in &ranked` in Rust).
+    // Use `for entry in mut ranked` for in-place mutation, or `for entry in move ranked` to consume.
+    for entry in ranked {
+        out.push("${format_entry(entry)}\n")
+        add_minutes(mut total_minutes, entry.minutes)
+    }
+    // Because the loop only borrowed `ranked`, we still own it here and can transfer ownership with `move`.
+    let topics = std.text.join(into_topics(move ranked), ", ")
+    // Using `ranked` after `move ranked` (e.g. `ranked.len()`) would be rejected at compile time with `use_after_move`.
+    out.push("topics: $topics\n")
+    out.push("total: ${total_minutes}m\n")
+    out
+}
+
+pub fn sample_log() -> str {
+    """
+    # Blood study log
+    blood: 45
+    wasm: 20
+    rust: 35
+    blood: 30
+    """
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let report = render_report(sample_log())?
+        std.sys.Stdio.write_out(report)?
+        0
+    } catch {
+        LogError.MissingColon => 1,
+        LogError.EmptyTopic => 1,
+        LogError.InvalidMinutes => 1,
+        std.sys.IoError { .. } => 2,
+    }
+}

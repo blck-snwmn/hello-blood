@@ -1,0 +1,9 @@
+.blood/
+.blood-cache/
+build/
+dist/
+*.wasm
+*.o
+*.so
+*.dylib
+*.a
