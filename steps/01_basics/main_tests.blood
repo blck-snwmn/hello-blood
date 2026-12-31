@@ -1,0 +1,68 @@
+/// Unit tests for Step 1 (`*_tests.blood` files are excluded from binary builds and discovered automatically by `blood test`).
+namespace basics
+
+test "borrowing keeps ownership while mut and move are explicit at call site" {
+    let entry = Entry { topic: "blood", minutes: 40 }
+    // Read borrow: `entry` remains owned and usable by the caller after `format_entry(entry)`.
+    let formatted = format_entry(entry)
+    assert formatted == "blood: 40m (steady)"
+    assert entry.minutes == 40
+
+    // Mutable borrow: there is no `let mut`; mutation is marked with `mut` at the call site.
+    let total: u64 = 40
+    add_minutes(mut total, 25)
+    assert total == 65
+
+    // Ownership transfer: `move` is explicit at the call site.
+    let items: Vec<Entry> = [entry, Entry { topic: "wasm", minutes: 20 }]
+    let topics = into_topics(move items)
+    // Uncommenting either line below fails compile-time checking with:
+    // `[access] rejected use_after_move: use of moved value items`
+    // let _ = items.len()
+    // let _ = into_topics(move items)
+
+    // Reassigning a new value to `items` makes the binding usable again.
+    items = [Entry { topic: "reassigned", minutes: 10 }]
+    assert items.len() == 1
+
+    assert topics.len() == 2
+    assert topics.get_cloned(0) == .Some("blood")
+    assert topics.get_cloned(1) == .Some("wasm")
+}
+
+test "classify uses match guards and exhaustive enum matching" {
+    assert classify(0) == .Starter
+    assert classify(30) == .Steady
+    assert classify(60) == .DeepDive
+    assert grade_label(.DeepDive) == "deep-dive"
+}
+
+test "parse_line succeeds with ?, falls back with ??, and reports typed LogError" {
+    // `?` unwraps on success and propagates failures early to the caller (or enclosing `try`/`catch`).
+    let ok = parse_line("  blood : 45 ")?
+    assert ok == Entry { topic: "blood", minutes: 45 }
+
+    // `??` provides a fallback value not only for `Option.None`, but also directly for `fails` calls.
+    let fallback = parse_line("broken line") ?? Entry { topic: "fallback", minutes: 0 }
+    assert fallback.topic == "fallback"
+
+    // A function with a single failure type can be converted into `Result<T, E>` with `try f()`.
+    assert (try parse_line("blood 45")) == .Err(.MissingColon)
+    assert (try parse_line("   : 45")) == .Err(.EmptyTopic)
+    assert (try parse_line("blood: forty")) == .Err(.InvalidMinutes)
+}
+
+test "render_report aggregates topics and sorts descending" {
+    let report = render_report(sample_log())?
+    let expected = "blood: 75m (deep-dive)\nrust: 35m (steady)\nwasm: 20m (steady)\ntopics: blood, rust, wasm\ntotal: 130m\n"
+    assert report == expected
+}
+
+test "main writes formatted report to captured stdout" {
+    provide { std.sys.Stdio.Capture } {
+        assert main() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("blood: 75m (deep-dive)\n")
+        assert out.ends_with("topics: blood, rust, wasm\ntotal: 130m\n")
+    }
+}
