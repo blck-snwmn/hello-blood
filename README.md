@@ -1,7 +1,7 @@
 # hello-blood
 
-Step-by-step hands-on examples for learning the **Blood** programming language (`v0.0.28`).
-The root `workspace.blood` groups each tutorial step under `steps/*`.
+Step-by-step hands-on examples for learning the **Blood** programming language.
+The root `workspace.blood` pins the toolchain and groups each tutorial step under `steps/*`.
 
 ## Common Commands
 
