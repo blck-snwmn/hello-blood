@@ -12,8 +12,8 @@ blood test
 blood lint
 
 # Test or run a single step
-blood test steps/02_refinement
-blood run refinement.main
+blood test steps/01_basics
+blood run basics.main
 ```
 
 ## Steps
@@ -21,4 +21,3 @@ blood run refinement.main
 | Step | Directory | Package | Topics |
 |---|---|---|---|
 | Step 1 | `steps/01_basics` | `basics` | Core syntax, ownership modes (borrow / `mut` / `move`), `fails` typed error handling, and collection aggregation |
-| Step 2 | `steps/02_refinement` | `refinement` | Refinement types (`where` constraints, exhaustive `match`, bounds/interval proofs, `.check()`, niche optimization), contracts (`requires` / `ensures`), and single-file inline tests |
