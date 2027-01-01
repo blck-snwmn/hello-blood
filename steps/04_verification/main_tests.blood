@@ -1,0 +1,124 @@
+/// Unit tests for Step 4: built-in `std.Tape` property tests, automatic shrinking, and `verify.Model` BFS state exploration.
+namespace verification
+
+// ============================================================================
+// 1. Built-in property-based testing (`(seed: u64, mut random: std.Tape)`)
+// ============================================================================
+
+test "page_count always covers every row without adding empty trailing pages" (seed: u64, mut random: std.Tape) {
+    let rows = random.uint_span(0, 10_000)
+    let raw_size = random.uint_span(1, 500)
+    // `let assert` fails the test immediately on pattern mismatch instead of returning early (preventing vacuous passes).
+    let assert .Some(per_page) = PageSize.check(raw_size)
+
+    let pages = page_count(rows, per_page)
+    // Property 1: all rows fit on the computed pages.
+    assert pages * per_page >= rows
+    // Property 2: removing one page would leave insufficient capacity.
+    if rows == 0 {
+        assert pages == 0
+    } else {
+        assert (pages - 1) * per_page < rows
+    }
+}
+
+test "a locked vault never decreases its balance across random action sequences" (seed: u64, mut random: std.Tape) {
+    let v = Vault.new()
+    let steps = random.uint_span(1, 32)
+    for _ in 0..steps {
+        let before = v
+        let action = random.draw<VaultAction>()
+        v.apply(action)
+        // Whenever the vault started locked and was not unlocked, its balance cannot decrease and its lock stays set.
+        let locked_stay = before.locked && action != .Unlock
+        assert !locked_stay || (v.balance >= before.balance && v.locked)
+    }
+    // Deterministically verify locked withdrawal rejection at the end of every trial as well.
+    let locked_balance = v.balance
+    v.apply(.Lock)
+    v.apply(.Withdraw(50))
+    assert v.locked && v.balance == locked_balance
+}
+
+// ============================================================================
+// 2. Automatic tape shrinking: reducing a random pagination failure down to `1` row
+// ============================================================================
+
+test "shrinking automatically reduces a random pagination failure down to 1 row" {
+    let verdict = verify.check(verify.TrialOptions { seed: 0, trials: 100 }) { mut tape =>
+        let rows = tape.pick(1000)
+        buggy_page_count(rows, 25) * 25 >= rows
+    }
+
+    // `verify.check` detects the bug (`.Violated`) and shrinks the failing draw down to minimal `rows == 1`.
+    if verdict is .Violated { witness: .Tape { witness }, .. } {
+        if witness.origin is .Trial { draws, .. } {
+            assert draws.len() == 1
+            assert draws[0] == 1
+        } else {
+            std.test.fail_msg("expected Trial origin")
+        }
+    } else {
+        std.test.fail_msg("expected buggy_page_count to violate the property")
+    }
+}
+
+// ============================================================================
+// 3. Exhaustive finite-state model checking (`verify.Model`)
+// ============================================================================
+
+impl verify.Model<AirlockState, AirlockAction> for Airlock {
+    fn init(_m: Airlock, mut out: Vec<AirlockState>) {
+        out.push(AirlockState.initial())
+    }
+
+    fn actions(_m: Airlock, _s: AirlockState, mut out: Vec<AirlockAction>) {
+        out.push(.OpenInner)
+        out.push(.CloseInner)
+        out.push(.OpenOuter)
+        out.push(.CloseOuter)
+        out.push(.Pressurize)
+        out.push(.Depressurize)
+    }
+
+    fn step(m: Airlock, s: AirlockState, a: AirlockAction) -> Option<AirlockState> {
+        m.transition(s, a)
+    }
+
+    fn check(_m: Airlock, s: AirlockState, mut broken: Vec<verify.FailureId>) {
+        if !s.is_safe() {
+            broken.push(verify.FailureId.invariant("airlock", .Custom("unsafe_airlock_state")))
+        }
+    }
+}
+
+test "model checker proves interlocked airlock is safe in every reachable state" {
+    let model = verify.spec<Airlock, AirlockState, AirlockAction>(Airlock { interlock: true })
+    let report = model.try_explore(verify.ExploreOptions { name: "safe_airlock" })
+
+    // Breadth-first exploration visits all 4 reachable states and proves the safety invariant holds everywhere.
+    report.verdict.assert_proved()
+    assert report.space.states_len() == 4
+}
+
+test "model checker finds shortest counterexample trace when interlock is disabled" {
+    let broken_model = verify.spec<Airlock, AirlockState, AirlockAction>(Airlock { interlock: false })
+    let report = broken_model.try_explore(verify.ExploreOptions { name: "broken_airlock" })
+
+    // Without interlocks, BFS immediately finds a shortest 2-step trace into an unsafe state.
+    if report.verdict is .Violated { witness: .Trace { steps, .. }, .. } {
+        assert steps.len() == 2
+    } else {
+        std.test.fail_msg("expected model checker to find a counterexample trace")
+    }
+}
+
+test "main runs verification demo summary" {
+    provide { std.sys.Stdio.Capture } {
+        assert main() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("pages(53, 25)=3 (buggy on 1 row=0)")
+        assert out.contains("vault balance=100 locked=false")
+        assert out.contains("airlock safe=true outer_open=true")
+    }
+}
