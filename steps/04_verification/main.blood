@@ -1,0 +1,174 @@
+/// Step 4: Property-based testing (with automatic shrinking) and finite-state model checking (`verify`).
+///
+/// 1. Pagination and a lockable `Vault`: verifying invariants across generated inputs and action sequences.
+/// 2. Spacecraft `Airlock`: exhaustively exploring every reachable state via `verify.Model`.
+namespace verification
+
+// ============================================================================
+// Part 1: Targets for property-based testing (pagination & lockable vault)
+// ============================================================================
+
+pub type PageSize = u64 where self >= 1 && self <= 10_000
+
+/// Ceiling division returning the number of pages needed to hold `rows` items at `per_page` items per page.
+pub fn page_count(rows: u64, per_page: PageSize) -> u64 {
+    if rows == 0 {
+        0
+    } else {
+        (rows - 1) / per_page + 1
+    }
+}
+
+/// Deliberately buggy floor-division implementation (returns `0` pages when `1 <= rows < per_page`).
+/// Used in tests to demonstrate how property testing + shrinking reduces random failures down to `rows == 1`.
+pub fn buggy_page_count(rows: u64, per_page: PageSize) -> u64 {
+    rows / per_page
+}
+
+/// `@derive(std.Draw)` generates random values directly from a `std.Tape` via `random.draw<VaultAction>()`.
+@derive(Copy, Eq, Show, std.Draw)
+pub enum VaultAction {
+    Deposit { amount: u8 }
+    Withdraw { amount: u8 }
+    Lock
+    Unlock
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vault {
+    pub balance: u64
+    pub locked: bool
+}
+
+pub fn Vault.new() -> Vault {
+    Vault { balance: 0, locked: false }
+}
+
+/// Apply an action to the vault. Deposits and withdrawals are ignored while `locked` is `true`.
+pub fn Vault.apply(mut v: Vault, action: VaultAction) {
+    match action {
+        .Deposit(n) => {
+            if !v.locked {
+                v.balance += n.to_u64()
+            }
+        },
+        .Withdraw(n) => {
+            let amt = n.to_u64()
+            if !v.locked && v.balance >= amt {
+                v.balance -= amt
+            }
+        },
+        .Lock => {
+            v.locked = true
+        },
+        .Unlock => {
+            v.locked = false
+        },
+    }
+}
+
+// ============================================================================
+// Part 2: Target for finite-state model checking (spacecraft airlock)
+// ============================================================================
+
+/// Airlock configuration (`interlock: true` enforces safety interlocks between doors and pressure).
+@derive(Copy, Eq, Show)
+pub struct Airlock {
+    pub interlock: bool
+}
+
+/// Reachable airlock state. Derives `Eq` and `Hash` so the BFS model checker tracks visited states.
+@derive(Copy, Eq, Hash, Show)
+pub struct AirlockState {
+    pub inner_open: bool
+    pub outer_open: bool
+    pub pressurized: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum AirlockAction {
+    OpenInner
+    CloseInner
+    OpenOuter
+    CloseOuter
+    Pressurize
+    Depressurize
+}
+
+pub fn AirlockState.initial() -> AirlockState {
+    AirlockState { inner_open: false, outer_open: false, pressurized: true }
+}
+
+/// Safety invariant: both doors are never open together, and the inner door is never open in vacuum.
+pub fn AirlockState.is_safe(s: AirlockState) -> bool {
+    let both_open = s.inner_open && s.outer_open
+    let vacuum_breach = s.inner_open && !s.pressurized
+    !both_open && !vacuum_breach
+}
+
+/// Single-step transition returning `.None` when an action is disabled in the current state.
+pub fn Airlock.transition(lock: Airlock, s: AirlockState, action: AirlockAction) -> Option<AirlockState> {
+    match action {
+        .OpenInner => {
+            if s.inner_open {
+                return .None
+            }
+            if lock.interlock && (s.outer_open || !s.pressurized) {
+                return .None
+            }
+            .Some(AirlockState { inner_open: true, ..s })
+        },
+        .CloseInner => {
+            if !s.inner_open { .None } else { .Some(AirlockState { inner_open: false, ..s }) }
+        },
+        .OpenOuter => {
+            if s.outer_open {
+                return .None
+            }
+            if lock.interlock && (s.inner_open || s.pressurized) {
+                return .None
+            }
+            .Some(AirlockState { outer_open: true, ..s })
+        },
+        .CloseOuter => {
+            if !s.outer_open { .None } else { .Some(AirlockState { outer_open: false, ..s }) }
+        },
+        .Pressurize => {
+            if s.pressurized || s.outer_open { .None } else { .Some(AirlockState { pressurized: true, ..s }) }
+        },
+        .Depressurize => {
+            if !s.pressurized {
+                return .None
+            }
+            if lock.interlock && s.inner_open {
+                return .None
+            }
+            .Some(AirlockState { pressurized: false, ..s })
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let pages = page_count(53, 25)
+        let bad_pages = buggy_page_count(1, 25)
+
+        let v = Vault.new()
+        v.apply(.Deposit(100))
+        v.apply(.Lock)
+        v.apply(.Withdraw(40))
+        v.apply(.Unlock)
+
+        let safe_lock = Airlock { interlock: true }
+        let s0 = AirlockState.initial()
+        let s1 = safe_lock.transition(s0, .Depressurize) ?? s0
+        let s2 = safe_lock.transition(s1, .OpenOuter) ?? s1
+
+        std.sys.Stdio.write_out("pages(53, 25)=$pages (buggy on 1 row=$bad_pages)\n")?
+        std.sys.Stdio.write_out("vault balance=${v.balance} locked=${v.locked}\n")?
+        std.sys.Stdio.write_out("airlock safe=${s2.is_safe()} outer_open=${s2.outer_open}\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
