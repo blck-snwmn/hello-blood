@@ -1,0 +1,240 @@
+/// Step 2: Refinement types (`where` constraints), function contracts, and single-file inline tests.
+///
+/// Models subscription quote calculations so invalid domain values cannot exist as typed values.
+/// Unlike Step 1 (`main_tests.blood`), this step places inline `test "..."` blocks in the same file.
+namespace refinement
+
+/// A month restricted to `1..=12`. Out-of-range literals (such as `0` or `13`) are rejected at compile time.
+pub type Month = u8 where self >= 1 && self <= 12
+
+/// A discount percentage restricted to `0..=100`, preventing >100% discounts at the type level.
+pub type DiscountPct = u8 where self <= 100
+
+/// A seat count restricted to `1..=1000`, ruling out zero-seat or unbounded orders at the boundary.
+pub type SeatCount = u64 where self >= 1 && self <= 1000
+
+// Refined types are distinct nominal types rather than transparent aliases for trait resolution,
+// and `@derive` is not supported on refined `type` definitions, so we implement `Eq` and `Show` explicitly.
+impl std.Eq for Month {
+    fn eq(a: Month, b: Month) -> bool { a == b }
+}
+impl std.Show for Month {
+    fn show(x: Month, mut s: str) { std.text.push_u64(mut s, x.to_u64()) }
+}
+
+impl std.Eq for DiscountPct {
+    fn eq(a: DiscountPct, b: DiscountPct) -> bool { a == b }
+}
+impl std.Show for DiscountPct {
+    fn show(x: DiscountPct, mut s: str) { std.text.push_u64(mut s, x.to_u64()) }
+}
+
+impl std.Eq for SeatCount {
+    fn eq(a: SeatCount, b: SeatCount) -> bool { a == b }
+}
+impl std.Show for SeatCount {
+    fn show(x: SeatCount, mut s: str) { std.text.push_u64(mut s, x) }
+}
+
+/// A validated subscription quote request. Any constructed instance guarantees all field invariants.
+@derive(Copy, Eq, Show)
+pub struct QuoteRequest {
+    pub month: Month
+    pub seats: SeatCount
+    pub discount: DiscountPct
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuoteError {
+    BadFormat
+    InvalidNumber
+    OutOfRangeMonth
+    OutOfRangeSeats
+    OutOfRangeDiscount
+}
+
+/// Exhaustive `match` over a refined type:
+/// Plain `u8` would require a `_ =>` fallback for `0` and `13..=255`,
+/// whereas `Month` is known to cover only `1..=12`, so listing `1..=12` is exhaustive.
+pub fn quarter(month: Month) -> str {
+    match month {
+        1 | 2 | 3 => "Q1",
+        4 | 5 | 6 => "Q2",
+        7 | 8 | 9 => "Q3",
+        10 | 11 | 12 => "Q4",
+    }
+}
+
+/// Path-sensitive bounds proof (similar in feel to smart casts / type narrowing):
+/// Inside `if raw >= 1 && raw <= 12`, the compiler proves `raw` satisfies `Month` and allows `quarter(raw)` directly.
+pub fn describe_raw_month(raw: u8) -> str {
+    if raw >= 1 && raw <= 12 {
+        "month $raw (${quarter(raw)})"
+    } else {
+        "invalid month ($raw)"
+    }
+}
+
+/// Interval-arithmetic proof #1 (`if` guard + addition on an immutable binding vs. in-place reassignment):
+/// When `raw` is in `1..=11`, a new binding `let next = raw + 1` is proved to be in `2..=12`,
+/// so `quarter(next)` compiles without `.check()`.
+/// (By contrast, mutating a local via `let r = raw; r += 1; quarter(r)` resets the path proof and fails `type_mismatch`.)
+pub fn next_billing_quarter(raw: u8) -> str {
+    if raw >= 1 && raw <= 11 {
+        let next = raw + 1
+        quarter(next)
+    } else if raw == 12 {
+        quarter(1)
+    } else {
+        "N/A"
+    }
+}
+
+/// Interval-arithmetic proof #2 (`if`-less modulo + addition):
+/// For any unsigned `month`, `month % 12` is proved to be in `0..=11` and `+ 1` shifts it to `1..=12`,
+/// so `month % 12 + 1` directly returns `Month` with no `if` guard or `.check()` (wrapping 12 -> 1).
+/// (Changing `12` to `13` would widen the range to `1..=13` and be rejected at compile time with `type_mismatch`.)
+pub fn next_month(month: Month) -> Month {
+    month % 12 + 1
+}
+
+/// Function contracts (`requires` precondition and `ensures` postcondition closure `{ return_val => cond }`):
+pub fn calculate_total(unit_price: u64, req: QuoteRequest) -> u64
+    requires unit_price <= 1_000_000
+    ensures { total => total <= unit_price * req.seats }
+{
+    let subtotal = unit_price * req.seats
+    let keep_pct: u64 = 100 - req.discount.to_u64()
+    subtotal * keep_pct / 100
+}
+
+/// Parse `"month,seats,discount"` (e.g. `"12,5,20"`) and validate dynamic values into refined types via `Type.check(v)`.
+pub fn parse_quote(line: str) -> QuoteRequest fails { QuoteError } {
+    let parts = line.split(",")
+    if parts.len() != 3 {
+        fail .BadFormat
+    }
+    let raw_month = parse_u8_field(parts[0])?
+    let raw_seats = parse_u64_field(parts[1])?
+    let raw_discount = parse_u8_field(parts[2])?
+
+    let .Some(month) = Month.check(raw_month) else {
+        fail .OutOfRangeMonth
+    }
+    let .Some(seats) = SeatCount.check(raw_seats) else {
+        fail .OutOfRangeSeats
+    }
+    let .Some(discount) = DiscountPct.check(raw_discount) else {
+        fail .OutOfRangeDiscount
+    }
+
+    QuoteRequest { month, seats, discount }
+}
+
+priv fn parse_u64_field(raw: str) -> u64 fails { QuoteError } {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } => fail .InvalidNumber,
+        std.Overflow {} => fail .InvalidNumber,
+    }
+}
+
+priv fn parse_u8_field(raw: str) -> u8 fails { QuoteError } {
+    let n = parse_u64_field(raw)?
+    if n > 255 {
+        fail .InvalidNumber
+    }
+    n.to_u8()
+}
+
+pub fn format_quote_line(unit_price: u64, req: QuoteRequest) -> str {
+    let total = calculate_total(unit_price, req)
+    let label = describe_raw_month(req.month)
+    let nm = next_month(req.month)
+    let next_q = next_billing_quarter(req.month)
+    "$label -> next:$nm($next_q) | seats=${req.seats} | discount=${req.discount}% | total=$total"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        // Compile-time literal checking: changing `month: 3` to `month: 13` fails at compile time.
+        let fixed = QuoteRequest { month: 3, seats: 3, discount: 10 }
+        std.sys.Stdio.write_out("${format_quote_line(1000, fixed)}\n")?
+
+        let parsed = parse_quote("12, 5, 20")?
+        std.sys.Stdio.write_out("${format_quote_line(1000, parsed)}\n")?
+        0
+    } catch {
+        QuoteError.BadFormat => 1,
+        QuoteError.InvalidNumber => 1,
+        QuoteError.OutOfRangeMonth => 1,
+        QuoteError.OutOfRangeSeats => 1,
+        QuoteError.OutOfRangeDiscount => 1,
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+// ============================================================================
+// Single-file inline tests (excluded from `blood build`, executed by `blood test`).
+// Test names share the `fn` namespace, so keep test titles distinct from function names.
+// ============================================================================
+
+test "literal refinement checks and exhaustive quarter matching" {
+    assert quarter(1) == "Q1"
+    assert quarter(6) == "Q2"
+    assert quarter(9) == "Q3"
+    assert quarter(12) == "Q4"
+    // Out-of-range literals are rejected at compile time:
+    // let _ = quarter(0)
+    // let _ = quarter(13)
+}
+
+test "path condition and interval arithmetic narrow raw u8 to Month" {
+    assert describe_raw_month(3) == "month 3 (Q1)"
+    assert describe_raw_month(0) == "invalid month (0)"
+    assert describe_raw_month(13) == "invalid month (13)"
+
+    // 1) Guarded `1..=11` + 1 on a new binding (`3 -> 4 = Q2`, `11 -> 12 = Q4`)
+    assert next_billing_quarter(3) == "Q2"
+    assert next_billing_quarter(11) == "Q4"
+    assert next_billing_quarter(12) == "Q1"
+    assert next_billing_quarter(0) == "N/A"
+
+    // 2) `if`-less modulo + addition proof (`month % 12 + 1` and `raw % 12 + 1` for arbitrary `u8`)
+    assert next_month(3) == 4
+    assert next_month(12) == 1
+    let arbitrary_raw: u8 = 250
+    assert quarter(arbitrary_raw % 12 + 1) == "Q4"
+}
+
+test "check validates runtime inputs into Option of refined type" {
+    assert Month.check(12) == .Some(12)
+    assert Month.check(0) == .None
+    assert Month.check(13) == .None
+
+    assert DiscountPct.check(100) == .Some(100)
+    assert DiscountPct.check(101) == .None
+
+    assert (try parse_quote("12, 5, 20")) == .Ok(QuoteRequest { month: 12, seats: 5, discount: 20 })
+    assert (try parse_quote("13, 5, 20")) == .Err(.OutOfRangeMonth)
+    assert (try parse_quote("12, 0, 20")) == .Err(.OutOfRangeSeats)
+    assert (try parse_quote("12, 5, 150")) == .Err(.OutOfRangeDiscount)
+}
+
+test "niche optimization packs Option<Month> into 1 byte" {
+    // Plain `u8` uses all 256 bit patterns so `Option<u8>` requires 2 bytes,
+    // whereas `Month` only uses `1..=12`, allowing `.None` to occupy an unused byte value in 1 byte.
+    assert std.mem.size_of<Option<u8>>() == 2
+    assert std.mem.size_of<Option<Month>>() == 1
+}
+
+test "calculate_total honors discount and main prints quotes" {
+    let req = QuoteRequest { month: 12, seats: 5, discount: 20 }
+    assert calculate_total(1000, req) == 4000
+
+    provide { std.sys.Stdio.Capture } {
+        assert main() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let expected = "month 3 (Q1) -> next:4(Q2) | seats=3 | discount=10% | total=2700\nmonth 12 (Q4) -> next:1(Q1) | seats=5 | discount=20% | total=4000\n"
+        assert out == expected
+    }
+}

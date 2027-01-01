@@ -1,0 +1,6 @@
+Package {
+    name: "refinement"
+    version: "0.1.0"
+    entry: "refinement.main"
+    caps: [.Stdio]
+}
