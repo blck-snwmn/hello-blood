@@ -1,0 +1,6 @@
+Package {
+    name: "effects_io"
+    version: "0.1.0"
+    entry: "effects_io.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+}

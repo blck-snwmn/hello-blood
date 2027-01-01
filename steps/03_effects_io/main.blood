@@ -1,0 +1,95 @@
+/// Step 3: Typed effects (`needs` / `provide`), custom `service` / `layer`, linear `Fd` + `defer`, and fault injection.
+///
+/// An atomic note saver and audit logger demonstrating:
+/// - Compile-time dependency injection via `service` (interface) and `layer` (implementation)
+/// - Default host services (`Fs`, `Clock`, etc.) vs. a non-default service wired explicitly with `provide`
+/// - Top-level companion methods (`fn SavedNote.audit_line(...)` called via `note.audit_line()`)
+namespace effects_io
+
+/// A custom `service` interface intentionally declared without a `default` layer.
+/// Entry points (`main` and tests) must explicitly choose and wire an implementation via `provide { ... }`.
+pub service AuditTag {
+    fn current_tag() -> str
+}
+
+/// A parameterized `layer` implementation accepting runtime configuration.
+/// The dot in `AuditTag.Named` uses Blood's `Owner.Companion` naming convention (`Service.Impl`).
+pub layer AuditTag.Named(move label: str): AuditTag {
+    fn current_tag() -> str {
+        label.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct SavedNote {
+    pub path: str
+    pub timestamp_ns: u64
+    pub tag: str
+}
+
+/// A companion function whose first parameter is `SavedNote` acts as a method (`note.audit_line()`).
+/// Blood keeps inherent methods flat at the top level rather than inside `impl Type { ... }` blocks.
+pub fn SavedNote.audit_line(note: SavedNote) -> str {
+    "saved path=${note.path} tag=${note.tag} ts=${note.timestamp_ns}\n"
+}
+
+/// Save a timestamped note using `Fs.write_atomic` (temp-file write + atomic rename) so partial writes
+/// or I/O failures never corrupt an existing note file.
+pub fn save_note_atomic(path: str, body: str) -> SavedNote
+    needs { std.sys.Fs, std.sys.Clock, AuditTag }
+    fails { std.sys.IoError }
+{
+    let ts = std.sys.Clock.now()
+    let tag = AuditTag.current_tag()
+    let content = "[$tag@$ts] $body\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?
+    SavedNote { path: path.clone(), timestamp_ns: ts, tag }
+}
+
+/// Append an entry to the audit log using a linear file descriptor (`std.os.Fd`) and `defer`.
+/// Because `std.os.Fd` is a `linear struct`, it must be consumed on every exit path (including early `?` returns);
+/// omitting `defer std.sys.Fs.close_quiet(move fd)` fails compile-time checking with `linear_not_consumed`.
+pub fn append_audit_log(audit_path: str, note: SavedNote)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Fs.open(audit_path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    std.sys.Fs.write_all(fd, note.audit_line())?
+}
+
+/// Save a note and append its audit record; downstream `needs { Fs, Clock, AuditTag }` propagate to this signature.
+pub fn record_note(dir: str, body: str) -> SavedNote
+    needs { std.sys.Fs, std.sys.Clock, AuditTag }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    let note_path = std.path.join(dir, "note.txt")
+    let audit_path = std.path.join(dir, "audit.log")
+
+    let saved = save_note_atomic(note_path, body)?
+    append_audit_log(audit_path, saved)?
+    saved
+}
+
+/// `Env`, `Fs`, `Clock`, and `Stdio` carry default `*.Live` layers, so listing them in `needs` wires host layers.
+/// `AuditTag` has no default, so `main` explicitly wires `provide { AuditTag.Named(move tag) }` (satisfying `AuditTag` locally).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let dir = std.sys.Env.var("BLOOD_NOTE_DIR") ?? "/tmp/hello-blood-effects"
+    let tag = std.sys.Env.var("BLOOD_AUDIT_TAG") ?? "prod-local"
+    provide { AuditTag.Named(move tag) } {
+        try {
+            let saved = record_note(dir, "hello typed effects")?
+            let note_text = std.sys.Fs.read_text(saved.path)?
+            std.sys.Stdio.write_out("note: $note_text")?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("I/O error at: $path")
+                1
+            },
+            std.Malformed { .. } => 2,
+        }
+    }
+}

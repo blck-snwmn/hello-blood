@@ -1,0 +1,58 @@
+/// Unit tests for Step 3: swapping filesystem, clock, custom service layers, and simulated disk faults without mocks.
+namespace effects_io
+
+/// A stateless stub layer implementing `AuditTag` for deterministic tests.
+priv layer AuditTag.FixedStub: AuditTag {
+    fn current_tag() -> str {
+        "stub-tag"
+    }
+}
+
+test "in-memory filesystem and controllable clock test file workflow without touching disk" {
+    // Inject `MemFs`, controllable virtual clock `Clock.Test`, and `AuditTag.FixedStub` at compile time.
+    provide { std.sys.MemFs, std.sys.Clock.Test, AuditTag.FixedStub } {
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        let first = record_note("/notes", "first memo")?
+        assert first.timestamp_ns == 100
+        assert first.tag == "stub-tag"
+        // Companion method can be called either via dot syntax or qualified companion name.
+        assert first.audit_line() == SavedNote.audit_line(first)
+
+        std.sys.Clock.Test.advance(std.time.nanos(250))
+        let second = record_note("/notes", "second memo")?
+        assert second.timestamp_ns == 350
+
+        // The note file reflects the latest atomic write, while the audit log records both saves.
+        assert std.sys.Fs.read_text("/notes/note.txt")? == "[stub-tag@350] second memo\n"
+        let audit = std.sys.Fs.read_text("/notes/audit.log")?
+        assert audit == "saved path=/notes/note.txt tag=stub-tag ts=100\nsaved path=/notes/note.txt tag=stub-tag ts=350\n"
+    }
+}
+
+test "simulated disk I/O fault preserves the previous note on atomic save failure" {
+    // Combine `SimDisk` + `SimFs` with a parameterized `AuditTag.Named("sim")` layer.
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, AuditTag.Named("sim") } {
+        // Cap simulated disk capacity at 44 bytes so the second atomic temp-file write hits ENOSPC.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 44 })
+
+        // First save (34 bytes) fits and succeeds.
+        let _ = save_note_atomic("/note.txt", "v1: must not be corrupted")?
+        assert std.sys.Fs.read_text("/note.txt")? == "[sim@0] v1: must not be corrupted\n"
+
+        // Second save fails with an I/O error while writing the temporary file, leaving `/note.txt` intact.
+        let second = try save_note_atomic("/note.txt", "v2: interrupted write that exceeds disk space")
+        assert second.is_err()
+        assert std.sys.Fs.read_text("/note.txt")? == "[sim@0] v1: must not be corrupted\n"
+    }
+}
+
+test "main wires AuditTag.Named from environment and runs completely in memory" {
+    // `main()` internally provides `AuditTag.Named(move tag)` while outer host services run in memory.
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("BLOOD_NOTE_DIR", "/virtual-dir")
+        std.sys.Env.Test.set("BLOOD_AUDIT_TAG", "ci-check")
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "note: [ci-check@0] hello typed effects\n"
+        assert std.sys.Fs.exists("/virtual-dir/audit.log")?
+    }
+}
